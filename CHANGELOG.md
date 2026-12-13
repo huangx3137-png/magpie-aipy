@@ -1,3 +1,12 @@
+## 1.1.30
+
+- 修复签到/领奖被站点加速乐（JSL）反爬拦死（2026-12-13 00:01 起活体复现）：`POST /api/user/checkin` 与 `POST /api/user/daily_tasks/claim` 回 **521** + `X-Via-JSL`，正文是设 `__jsl_clearance_s` 的脚本；旧代码在 `read()` 里直接抛「返回的不是 JSON：<script>…」，签到与领奖全挂。读接口（余额、令牌、价格表）不受影响，所以面板看着正常、只有签到红字。
+- 新增 `src/jsl.mjs`：两段挑战都在 `node:vm` 的最小 DOM 环境里跑（第一段是纯字符串拼接；第二段用 `setTimeout` 延迟 1.5 秒设 cookie），拿到 `__jsl*` 后重试，最多 3 轮。沙箱里不放任何宿主函数（连 `setTimeout` 都在沙箱内定义）并关掉 `codeGeneration.strings`，脚本摸不到宿主全局；只接受 `__jsl*` 名字，防止脚本往 jar 里塞别的 cookie。
+- `api.mjs` 统一走 `fetchText`：按 host 维护 cookie jar（`__jsluid_s` 一年、clearance 1 小时），**只有**响应是 521 / 挑战页才解、才重发 —— 被 WAF 拒掉的请求上游没有执行，重发不会产生第二次签到。解不出来时报「站点风控拦截（加速乐 521）」，不再把整段脚本糊到卡片上。
+- 不预探测：宿主重启、代理换出口都会让旧 clearance 失效，所以只在真收到挑战时解（实测冷启动两轮、约 0.3–0.6 秒）。
+- 新增 `tests/jsl.test.mjs` 7 条：挑战识别、两段脚本求解、非 `__jsl` 名字过滤、请求层 521→521→JSON 重试、解不出来时的文案、cookie 按 host 隔离。
+- 回归 193/193 + `scripts/check.mjs` 全绿；node 与 magpie 自带的 bun 1.4.5 双运行时活体对拍：bogus token 走完 521→521→401「无权进行此操作」，说明盾已过、请求真正到达业务层。
+
 ## 1.1.29
 
 - 测试卫生修复（1.1.28 自愈备份的伴生问题，发布后复查发现）：checkin 测试夹具（uid u1 / key sk-x）经新增的自愈备份写进了真实 ~/.cache/magpie（aipy-auth-u1.json）。readNewestBackup 要求 apiKey/access，u1 只有 key 被跳过——恢复入口未受实际影响，但测试不应触碰用户真实缓存目录。makeCheckin(c, deps={}) 增加 backup 注入（默认 backupAuth），6 处测试调用点全部传 noop；已删除污染夹具，全套件重跑后不再出现。生产路径（daily/宿主签到）仍走真实备份。

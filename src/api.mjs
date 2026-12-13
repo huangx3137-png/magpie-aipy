@@ -11,6 +11,14 @@
 import { BASE, WEB, QUOTA_PER_CNY, QUOTA_PER_STONE } from "./context.mjs"
 import { AIPY_UA as UA } from "./ua.mjs"
 import { hasNum } from "./num.mjs"
+import {
+  absorbSetCookies,
+  cookieHeaderFor,
+  looksLikeChallenge,
+  rememberJslCookies,
+  setCookiesOf,
+  solveChallenge,
+} from "./jsl.mjs"
 
 export class ApiError extends Error {
   constructor(message, { status = 0, code = "", url = "" } = {}) {
@@ -59,14 +67,25 @@ function webHeaders(token, uid) {
   return h
 }
 
-export async function read(res, url = "") {
-  const text = await res.text()
-  let body
-  try {
-    body = text ? JSON.parse(text) : {}
-  } catch {
-    throw new ApiError(`返回的不是 JSON：${text.slice(0, 200)}`, { status: res.status, url })
+function notJsonError(text, res, url) {
+  if (res?.status === 521 || looksLikeChallenge(text)) {
+    return new ApiError("站点风控拦截（加速乐 521），自动过盾未成功；稍后重试或换网络再试", {
+      status: res.status,
+      url,
+    })
   }
+  return new ApiError(`返回的不是 JSON：${text.slice(0, 200)}`, { status: res.status, url })
+}
+
+function parseJsonText(text, res, url) {
+  try {
+    return text ? JSON.parse(text) : {}
+  } catch {
+    throw notJsonError(text, res, url)
+  }
+}
+
+function checkBody(body, res, url) {
   if (!res.ok) {
     throw new ApiError(body?.message || body?.error?.message || `HTTP ${res.status}`, {
       status: res.status,
@@ -84,14 +103,47 @@ export async function read(res, url = "") {
   return body
 }
 
+export async function read(res, url = "") {
+  const text = await res.text()
+  return checkBody(parseJsonText(text, res, url), res, url)
+}
+
+/** 一次请求最多解几轮挑战：实测两轮（stage1 → stage2），留一轮余量 */
+const JSL_ROUNDS = 3
+
+/**
+ * 发请求并读文本，顺带处理加速乐挑战（见 src/jsl.mjs 头注）。
+ *
+ * 只有响应体真的长成挑战页才解、才重试 —— 521 被 WAF 拒掉的请求上游没有执行，
+ * 重发不会产生第二次签到/领奖。业务请求一律走这里，jar 里的 `__jsluid_s` /
+ * `__jsl_clearance_s` 由它统一带上。
+ */
+async function fetchText(url, init = {}, { signal, timeout = TIMEOUT.short } = {}) {
+  let last = null
+  for (let round = 0; round <= JSL_ROUNDS; round++) {
+    const headers = { ...(init.headers ?? {}) }
+    const jar = cookieHeaderFor(url)
+    if (jar) headers.cookie = headers.cookie ? `${headers.cookie}; ${jar}` : jar
+    const res = await fetchOf()(url, { ...init, headers, signal: withTimeoutSignal(timeout, signal) })
+    absorbSetCookies(url, setCookiesOf(res))
+    const text = await res.text()
+    last = { res, text }
+    // 521 就是加速乐的拦截码；挑战页的脚本名可能被拆成单字符，不能只靠正文里的字面量判断
+    if (res.status !== 521 && !looksLikeChallenge(text)) return last
+    const solved = solveChallenge(text, { userAgent: UA, url })
+    if (solved.length === 0) return last
+    rememberJslCookies(url, solved)
+  }
+  return last
+}
+
 async function request(url, { method = "GET", headers, body, timeout = TIMEOUT.short, signal } = {}) {
-  const res = await fetchOf()(url, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: withTimeoutSignal(timeout, signal),
-  })
-  return read(res, url)
+  const { res, text } = await fetchText(
+    url,
+    { method, headers, body: body === undefined ? undefined : JSON.stringify(body) },
+    { signal, timeout },
+  )
+  return checkBody(parseJsonText(text, res, url), res, url)
 }
 
 // ── 账号 API（www.trustoken.cn/api） ──────────────────────────────────
@@ -106,19 +158,12 @@ async function webGet(path, token, uid, signal) {
  */
 async function webPostSoft(path, token, uid, body, signal) {
   const url = `${WEB}${path}`
-  const res = await fetchOf()(url, {
-    method: "POST",
-    headers: webHeaders(token, uid),
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: withTimeoutSignal(TIMEOUT.short, signal),
-  })
-  const text = await res.text()
-  let json
-  try {
-    json = text ? JSON.parse(text) : {}
-  } catch {
-    throw new ApiError(`返回的不是 JSON：${text.slice(0, 200)}`, { status: res.status, url })
-  }
+  const { res, text } = await fetchText(
+    url,
+    { method: "POST", headers: webHeaders(token, uid), body: body === undefined ? undefined : JSON.stringify(body) },
+    { signal },
+  )
+  const json = parseJsonText(text, res, url)
   if (!res.ok) {
     throw new ApiError(json?.message || `HTTP ${res.status}`, {
       status: res.status,
@@ -230,11 +275,12 @@ export async function claimDailyTask(token, uid, task_type, opts = {}) {
 
 async function publicGet(path, timeout = TIMEOUT.short, signal) {
   const url = `${WEB}${path}`
-  const res = await fetchOf()(url, {
-    headers: { accept: "application/json", "user-agent": UA },
-    signal: withTimeoutSignal(timeout, signal),
-  })
-  return read(res, url)
+  const { res, text } = await fetchText(
+    url,
+    { headers: { accept: "application/json", "user-agent": UA } },
+    { signal, timeout },
+  )
+  return checkBody(parseJsonText(text, res, url), res, url)
 }
 
 /** 站点配置：quota_per_unit、签到/任务开关、注册奖励、邀请奖励… */
