@@ -15,6 +15,35 @@ import { BASE } from "../context.mjs"
 import { replayableBody } from "../status.mjs"
 import { normalizeUpstream, TTFB_MS } from "../relay.mjs"
 import { AIPY_UA } from "../ua.mjs"
+import { upstreamIdOf } from "../models.mjs"
+
+function restoreRequestBody(body) {
+  if (typeof body !== "string" || !body.trim()) return body
+  let parsed
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    return body
+  }
+  if (!parsed || typeof parsed !== "object" || typeof parsed.model !== "string") return body
+  const upstream = upstreamIdOf(parsed.model)
+  if (!upstream || upstream === parsed.model) return body
+  return JSON.stringify({ ...parsed, model: upstream })
+}
+
+function restoreInit(init) {
+  if (!init) return init
+  const body = restoreRequestBody(init.body)
+  return body === init.body ? init : { ...init, body }
+}
+
+function restoreRequest(input, init) {
+  if (input instanceof Request) {
+    const body = restoreRequestBody(init?.body)
+    return body === init?.body ? { input, init } : { input: new Request(input, { ...init, body }), init }
+  }
+  return { input, init: restoreInit(init) }
+}
 
 export function makeLoader(c, deps = {}) {
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch
@@ -65,7 +94,8 @@ export function makeLoader(c, deps = {}) {
             // fetchImpl 同步抛错（或 AbortSignal.any 对非法 signal 抛 TypeError）也必须走 finally
             // 清 timer/listener：否则 ttfb 定时器挂着、timeout promise 无 handler 拒绝 →
             // unhandledRejection（Node 默认崩进程；生产 ttfbMs=180s）。故 fetchImpl 调用挪进 try（第十六轮 P2）。
-            const p = fetchImpl(input, { ...init, signal })
+            const restored = restoreRequest(input, init)
+            const p = fetchImpl(restored.input, { ...restored.init, signal })
             // 超时/取消先结算后，底层 fetch 可能晚 reject（吞掉防 unhandledRejection）或晚 resolve：
             // 晚到的 Response body 既不消费也不取消会泄漏流/连接，已 abort 时主动 cancel（第十轮 P2）。
             p.then((r) => { if (ctl.signal.aborted || init?.signal?.aborted) { try { r?.body?.cancel?.().catch(() => {}) } catch {} } }, () => {})

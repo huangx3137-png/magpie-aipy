@@ -1,8 +1,24 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { isUsable, visionOf, contextOf, buildModels, mergeModels, offlineCatalog, freeIdsIn, entryFor } from "../src/models.mjs"
+import { isUsable, visionOf, contextOf, buildModels, mergeModels, offlineCatalog, freeIdsIn, entryFor, exposedId, upstreamIdOf } from "../src/models.mjs"
 import { pricingIndex } from "../src/pricing.mjs"
+
+test("模型展示 id 可逆编码，打断宿主内置目录家族覆盖", () => {
+  assert.equal(exposedId("deepseek-v4.1-flash"), "aipy-deepseek--v4.1--flash")
+  assert.equal(upstreamIdOf("aipy-deepseek--v4.1--flash"), "deepseek-v4.1-flash")
+  assert.equal(upstreamIdOf("deepseek-v4.1-flash"), "deepseek-v4.1-flash")
+  assert.equal(exposedId("aipy-deepseek--v4.1--flash"), "aipy-deepseek--v4.1--flash")
+})
+
+test("动态目录编码展示 id、api.id 保留厂商 id，工具能力保持开启", () => {
+  const models = buildModels([{ id: "qwen3.8-flash", name: "Qwen" }], null)
+  const id = exposedId("qwen3.8-flash")
+  assert.ok(models[id])
+  assert.equal(models[id].api.id, "qwen3.8-flash")
+  assert.equal(models[id].capabilities.toolcall, true)
+  assert.equal(models[id].limit.context, 1_000_000)
+})
 
 const PRICING = pricingIndex([
   { model_name: "qwen3.8-flash", quota_type: 0, model_ratio: 37.5, model_price: 0, completion_ratio: 1 },
@@ -34,8 +50,8 @@ test("上下文：超过 10M 的占位值退回静态表", () => {
 
 test("buildModels 把免费 / 免费额度优先 / 单价写进条目", () => {
   const models = buildModels([{ id: "qwen3.8-flash" }, { id: "aipy-fast" }, { id: "gpt-image-2" }], PRICING)
-  assert.deepEqual(Object.keys(models).sort(), ["aipy-fast", "qwen3.8-flash"], "生图模型被过滤")
-  assert.equal(models["qwen3.8-flash"].free, undefined)
+  assert.deepEqual(Object.keys(models).sort(), ["aipy-fast", "aipy-qwen3.8--flash"], "生图模型被过滤")
+  assert.equal(models["aipy-qwen3.8--flash"].free, undefined)
   assert.match(models["aipy-fast"].name, /免费额度优先/)
   assert.deepEqual(models["aipy-fast"].stones, { input: 3.5, output: 23.94 })
 })

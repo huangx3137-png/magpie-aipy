@@ -18,6 +18,28 @@ const STATIC_CONTEXT = new Map(MODELS.map(([id, , ctx]) => [id, ctx]))
 const STATIC_VISION = new Map(MODELS.map(([id, , , vision]) => [id, !!vision]))
 const STATIC_NAME = new Map(MODELS.map(([id, name]) => [id, name]))
 
+export const EXPOSED_PREFIX = "aipy-"
+
+/**
+ * 展示 id → 上游 id。非本插件前缀原样返回，兼容旧客户端直发裸 id。
+ * 双横线是编码标记，还原时无条件折回单横线。
+ */
+export function upstreamIdOf(modelId) {
+  const id = String(modelId ?? "")
+  return /^aipy-/i.test(id) ? id.slice(EXPOSED_PREFIX.length).replace(/--/g, "-") : id
+}
+
+/**
+ * 上游 id → 展示 id。把 `-` 展开成 `--`，打断宿主 models.dev 的家族/后缀覆盖；
+ * 否则宿主会用内置假 context_length / pricing / reasoning_levels 覆盖插件声明，
+ * 表现为“读不懂上下文、工具调用乱答”。已编码的 id 原样返回，保证幂等。
+ */
+export function exposedId(upstreamId) {
+  const id = String(upstreamId ?? "")
+  if (!id || /^aipy-/i.test(id)) return id
+  return `${EXPOSED_PREFIX}${id.replace(/-/g, "--")}`
+}
+
 /**
  * 不像 chat 模型的 id：embedding / rerank / 语音 / 生图 / 生视频 / 3D / 音乐 / 角色扮演。
  * 列进 chat 列表里选中必报错，所以一律过滤。
@@ -26,7 +48,7 @@ const NOT_CHAT =
   /embed|rerank|tts|whisper|asr|(^|[-_/])(image|imagen|dall-?e|flux|seedream|cogview|sdxl|stable-diffusion|wanx|kolors|hidream|banana|seedance|mureka|tripo)([-_/]|$)|-3d-|roleplay|decision-model/i
 
 export function isUsable(m) {
-  const id = String(m?.id ?? "")
+  const id = upstreamIdOf(m?.id)
   if (!id) return false
   if (NOT_CHAT.test(id)) return false
   const tags = Array.isArray(m?.tags) ? m.tags : []
@@ -42,7 +64,7 @@ export function isUsable(m) {
 export function visionOf(m) {
   const mods = m?.features?.modalities?.input
   if (Array.isArray(mods)) return mods.includes("image")
-  return STATIC_VISION.get(String(m?.id ?? "")) === true
+  return STATIC_VISION.get(upstreamIdOf(m?.id)) === true
 }
 
 /** 上下文：超过 10M 视为占位值（上游确实返回过 1e11），退回静态表 */
@@ -53,7 +75,7 @@ export function contextOf(m) {
     const n = Number(raw)
     if (n > 0 && n <= 10_000_000) return n
   }
-  return STATIC_CONTEXT.get(String(m?.id ?? "")) ?? 1_000_000
+  return STATIC_CONTEXT.get(upstreamIdOf(m?.id)) ?? 1_000_000
 }
 
 /** 输出上限：实查上游 features.limit.output（第十九轮：旧代码编造 Math.min(384000,context)）。
@@ -68,7 +90,7 @@ export function outputOf(m) {
 }
 
 export function nameOf(m) {
-  const id = String(m?.id ?? "")
+  const id = upstreamIdOf(m?.id)
   return String(m?.name ?? STATIC_NAME.get(id) ?? id)
 }
 
@@ -78,11 +100,14 @@ export function nameOf(m) {
  * 不让 magpie 的路由权重吃一个猜出来的数。
  */
 export function entryFor(id, name, vision, { context, output, pricing } = {}) {
-  const p = pricing?.get?.(id) ?? null
-  return modelEntry(id, name, vision, {
-    context: context || STATIC_CONTEXT.get(id) || 1_000_000,
+  const upstreamId = upstreamIdOf(id)
+  const displayId = exposedId(upstreamId)
+  const p = pricing?.get?.(upstreamId) ?? pricing?.get?.(id) ?? null
+  return modelEntry(displayId, name, vision, {
+    apiId: upstreamId,
+    context: context || STATIC_CONTEXT.get(upstreamId) || STATIC_CONTEXT.get(id) || 1_000_000,
     output: output || 0,
-    rate: rateOf(id)?.input,
+    rate: rateOf(upstreamId)?.input || rateOf(id)?.input,
     free: isFree(p),
     tag: !isFree(p) && isGiftFirst(p) ? GIFT_FIRST_TAG : "",
     stones: stonesOf(p),
@@ -94,7 +119,7 @@ export function buildModels(live, pricing) {
   const out = {}
   for (const m of live || []) {
     if (!isUsable(m)) continue
-    const id = String(m.id)
+    const id = exposedId(upstreamIdOf(m.id))
     out[id] = entryFor(id, nameOf(m), visionOf(m), { context: contextOf(m), output: outputOf(m), pricing })
   }
   return out
@@ -106,7 +131,7 @@ export function mergeModels(live, pricing) {
   // live 里明确出现、但被 isUsable 判为不适用的（lock/vip/非 chat），静态补位不能复活它，
   // 否则上游已锁死的模型仍留在目录里选中必报错（第八轮 P2）。整体接口失败 live=[] 时不删，按原降级。
   for (const m of live || []) {
-    const id = String(m?.id ?? "")
+    const id = exposedId(upstreamIdOf(m?.id))
     if (id && !isUsable(m)) delete out[id]
   }
   for (const [id, model] of Object.entries(buildModels(live, pricing))) out[id] = model
@@ -117,7 +142,8 @@ export function mergeModels(live, pricing) {
 export function offlineCatalog(pricing) {
   const out = {}
   for (const [id, name, context, vision] of MODELS) {
-    out[id] = entryFor(id, name, vision, { context, pricing })
+    const displayId = exposedId(id)
+    out[displayId] = entryFor(displayId, name, vision, { context, pricing })
   }
   return out
 }

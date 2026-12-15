@@ -235,16 +235,22 @@ test("makeRefresh：403 返回 undefined 保留登录态；401 抛 signIn:expire
 // ── loader：走注入 fetch（铁律 3）+ TTFB 超时 504 kept + 403 归一 ───────────────
 test("makeLoader：用注入的 fetchImpl，不裸用 globalThis.fetch", async () => {
   let called = 0
+  let seenBody = ""
   const loader = makeLoader(ctx, {
-    fetchImpl: async () => {
+    fetchImpl: async (_url, init) => {
       called++
+      seenBody = String(init?.body ?? "")
       return jsonRes(200, { choices: [{ message: { content: "ok" } }] })
     },
   })
   const cfg = await loader(async () => ({ key: "k" }))
-  const res = await cfg.fetch("https://api.trustoken.cn/v1/chat/completions", { method: "POST", body: "{}" })
+  const res = await cfg.fetch("https://api.trustoken.cn/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "aipy-qwen3.8--flash", messages: [] }),
+  })
   assert.equal(called, 1)
   assert.equal(res.status, 200)
+  assert.equal(JSON.parse(seenBody).model, "qwen3.8-flash", "展示 id 必须在发上游前还原")
 })
 
 test("makeLoader：首字节超时 → 504 + x-magpie-sign-in:kept", async () => {
@@ -585,7 +591,7 @@ test("makeModels：首次取消的 fallback 不落缓存，换活 signal 再调�
   await m(null, { auth: { key: "kM" }, signal: ctl.signal })
   const live = await m(null, { auth: { key: "kM" } })
   assert.equal(calls, 2, "取消那次不应落缓存，第二次应重新拉")
-  assert.ok(live["live-x"])
+  assert.ok(live["aipy-live--x"])
 })
 
 // ── 第四轮 P2：settle 领奖失败不再静默 done:true ─────────────────────────────────
@@ -784,8 +790,8 @@ test("mergeModels：上游明确 lock 的模型不被静态补位复活；静态
     { id: "brand-new-model", name: "新模型" },
   ]
   const merged = mergeModels(live, pricing)
-  assert.equal(merged["qwen3.8-flash"], undefined, "上游已锁死的模型不能留在目录里")
-  assert.ok(merged["brand-new-model"], "上游新模型要进目录")
+  assert.equal(merged["aipy-qwen3.8--flash"], undefined, "上游已锁死的模型不能留在目录里")
+  assert.ok(merged["aipy-brand--new--model"], "上游新模型要进目录")
   const staticOnly = Object.keys(offlineCatalog(pricing)).find((id) => !live.some((m) => m.id === id))
   assert.ok(merged[staticOnly], "上游未出现的静态项仍补位")
   // 整体接口失败（live=[]）→ 静态兜底完整，不删任何项
@@ -1762,7 +1768,7 @@ test("modelEntry/entryFor：output 实查值进 limit.output，缺值退保守�
 test("静态表不放已下架 id；保留价格表确实存在的 kimi-k3.1-pro/hy4-flash", () => {
   const ids = Object.keys(offlineCatalog(null))
   for (const dead of ["kimi/kimi-k3", "hy3", "hy4-preview"]) assert.ok(!ids.includes(dead), `${dead} 已不在价格表，必须移除`)
-  for (const live of ["kimi-k3.1-pro", "hy4-flash"]) assert.ok(ids.includes(live), `${live} 必须保留`)
+  for (const live of ["aipy-kimi--k3.1--pro", "aipy-hy4--flash"]) assert.ok(ids.includes(live), `${live} 必须保留`)
 })
 test("429 映射恒带 Retry-After，原生 429 头保留", async () => {
   const mapped = await normalizeUpstream(jsonRes(400, { error: { message: "请求频率限制 too many requests" } }))
